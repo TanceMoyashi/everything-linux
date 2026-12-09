@@ -43,9 +43,13 @@ pub fn join_path(dir: &str, name: &str) -> String {
     }
 }
 
+/// (dev, ino) identity of a watched directory. Paths can be reused
+/// by a different directory after a rename; the inode cannot.
+pub type DirKey = (u64, u64);
+
 pub struct Watcher {
     fd: i32,
-    wd_to_dir: HashMap<i32, String>,
+    wd_to_dir: HashMap<i32, (String, DirKey)>,
     dir_to_wd: HashMap<String, i32>,
 }
 
@@ -67,6 +71,10 @@ impl Watcher {
     }
 
     pub fn dir_for_wd(&self, wd: i32) -> Option<String> {
+        self.wd_to_dir.get(&wd).map(|(p, _)| p.clone())
+    }
+
+    pub fn entry_for_wd(&self, wd: i32) -> Option<(String, DirKey)> {
         self.wd_to_dir.get(&wd).cloned()
     }
 
@@ -81,10 +89,15 @@ impl Watcher {
     }
 
     pub fn add_watch(&mut self, dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
         let key = dir.to_string_lossy().into_owned();
         if self.dir_to_wd.contains_key(&key) {
             return true;
         }
+        let idkey: DirKey = match std::fs::symlink_metadata(dir) {
+            Ok(md) => (md.dev(), md.ino()),
+            Err(_) => return false,
+        };
         let cs = match CString::new(dir.as_os_str().as_bytes()) {
             Ok(c) => c,
             Err(_) => return false,
@@ -97,13 +110,27 @@ impl Watcher {
         // watched under another path (renames, bind mounts). The watch
         // follows the inode, so the newest path wins and the stale
         // alias is dropped from the reverse map.
-        if let Some(old) = self.wd_to_dir.insert(wd, key.clone()) {
+        if let Some((old, _)) = self.wd_to_dir.insert(wd, (key.clone(), idkey)) {
             if old != key {
                 self.dir_to_wd.remove(&old);
             }
         }
         self.dir_to_wd.insert(key, wd);
         true
+    }
+
+    /// Remove every kernel watch and clear the bookkeeping. Used by
+    /// overflow recovery: watches on subtrees that moved out of the
+    /// roots (whose events were lost in the overflow) would otherwise
+    /// leak kernel watch budget forever.
+    pub fn remove_all_watches(&mut self) {
+        let wds: Vec<i32> = self.wd_to_dir.keys().cloned().collect();
+        for wd in wds {
+            unsafe {
+                libc::inotify_rm_watch(self.fd, wd);
+            }
+        }
+        self.clear_maps();
     }
 
     pub fn add_watches(&mut self, dirs: &[PathBuf]) -> usize {
@@ -137,7 +164,7 @@ impl Watcher {
     }
 
     fn forget_wd(&mut self, wd: i32) {
-        if let Some(dir) = self.wd_to_dir.remove(&wd) {
+        if let Some((dir, _)) = self.wd_to_dir.remove(&wd) {
             self.dir_to_wd.remove(&dir);
         }
     }
@@ -183,7 +210,7 @@ impl Watcher {
                 });
             } else if mask & libc::IN_IGNORED != 0 {
                 self.forget_wd(wd);
-            } else if let Some(dir) = self.wd_to_dir.get(&wd) {
+            } else if let Some((dir, _)) = self.wd_to_dir.get(&wd) {
                 out.push(Event {
                     wd,
                     dir: dir.clone(),

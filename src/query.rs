@@ -27,11 +27,12 @@ pub struct Query {
 
 pub fn parse(input: &str, regex_mode: bool, case_sensitive: bool) -> Result<Query, String> {
     if regex_mode {
-        // The pattern is used verbatim (only a trailing newline from
-        // line-based transports is stripped): leading/trailing spaces
-        // can be meaningful in a regex.
-        let raw = input.strip_suffix('\n').unwrap_or(input).to_string();
-        if raw.trim().is_empty() {
+        // The pattern is used completely verbatim: it arrives as a
+        // JSON string value, so no transport newline is attached, and
+        // leading/trailing whitespace (even a whitespace-only
+        // pattern) can be meaningful in a regex.
+        let raw = input.to_string();
+        if raw.is_empty() {
             return Err("empty query".to_string());
         }
         let re = RegexBuilder::new(&raw)

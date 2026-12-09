@@ -228,16 +228,25 @@ impl Index {
         }
         // Unique tmp name per process (two daemons sharing a data dir
         // must not corrupt each other's snapshot) and owner-only mode:
-        // the snapshot lists every indexed path on the machine.
-        let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+        // the snapshot lists every indexed path on the machine. The
+        // name is `<file>.tmp<PID>` — the daemon's event filter and
+        // walk filter recognise exactly this `.tmp` prefix.
+        let tmp = {
+            let mut os = file.as_os_str().to_owned();
+            os.push(format!(".tmp{}", std::process::id()));
+            PathBuf::from(os)
+        };
         {
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             let mut f = fs::OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(true)
                 .mode(0o600)
                 .open(&tmp)?;
+            // mode() only applies at creation; enforce it also when a
+            // leftover tmp file from an earlier run is reused.
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
             f.write_all(&buf)?;
             f.sync_all()?;
         }
@@ -264,29 +273,37 @@ impl Index {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad snapshot"));
         }
         // Sanity-check counts against the bytes that remain before
-        // trusting them as allocation sizes. A root needs at least
-        // 4 (len) bytes; an entry at least 4+8+8+1 = 21 bytes.
-        let nroots = cur.u32()? as usize;
+        // trusting them. A root needs at least 4 (len) bytes; an
+        // entry at least 4+8+8+1 = 21 bytes. Even a count that passes
+        // is never trusted as an allocation size: preallocation is
+        // capped, and the Vec grows as records actually parse, so a
+        // header-valid but hostile file cannot force a huge
+        // allocation ahead of the bytes it contains.
+        let nroots = usize::try_from(cur.u32()?).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "snapshot root count overflow")
+        })?;
         if nroots > cur.remaining() / 4 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "snapshot root count out of range",
             ));
         }
-        let mut roots = Vec::with_capacity(nroots);
+        let mut roots = Vec::with_capacity(nroots.min(4096));
         for _ in 0..nroots {
             let len = cur.u32()? as usize;
             roots.push(strict_utf8(cur.take(len)?)?);
         }
         let built_unix = cur.i64()?;
-        let n = cur.u64()? as usize;
+        let n = usize::try_from(cur.u64()?).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "snapshot entry count overflow")
+        })?;
         if n > cur.remaining() / 21 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "snapshot entry count out of range",
             ));
         }
-        let mut entries = Vec::with_capacity(n);
+        let mut entries = Vec::with_capacity(n.min(1 << 16));
         for _ in 0..n {
             let len = cur.u32()? as usize;
             let path = strict_utf8(cur.take(len)?)?;

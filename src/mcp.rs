@@ -51,18 +51,33 @@ pub fn run_mcp() -> i32 {
 
 fn handle(msg: &Value, socket: &PathBuf) -> Option<Value> {
     let id = msg.get("id").cloned();
+    if !msg.is_object() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32600, "message": "invalid request: not a JSON object" }
+        }));
+    }
+    if let Some(v) = msg.get("jsonrpc") {
+        if v.as_str() != Some("2.0") {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32600, "message": "invalid request: jsonrpc must be \"2.0\"" }
+            }));
+        }
+    }
     let method = match msg["method"].as_str() {
         Some(m) => m,
         None => {
-            // No usable method: an Invalid Request when the caller
-            // expects an answer, silence for notifications.
-            return id.map(|id| {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32600, "message": "invalid request: method must be a string" }
-                })
-            });
+            // A request object without a method is an Invalid
+            // Request, answered with the request id or null. (Real
+            // notifications carry a method, so they never land here.)
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32600, "message": "invalid request: method must be a string" }
+            }));
         }
     };
     match method {
@@ -141,6 +156,9 @@ fn tool_defs() -> Value {
 /// (unknown tool, wrong argument types). Daemon-side failures are
 /// tool results with isError, not protocol errors.
 fn call_tool(name: &str, args: &Value, socket: &PathBuf) -> Result<Value, String> {
+    if !args.is_null() && !args.is_object() {
+        return Err("arguments must be an object".to_string());
+    }
     let req = match name {
         "search" => {
             let q = match args["query"].as_str() {

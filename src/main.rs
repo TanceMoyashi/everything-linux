@@ -130,9 +130,15 @@ fn cmd_daemon(args: &[String]) -> i32 {
     // indexed twice.
     let all = roots.clone();
     roots.retain(|r| {
-        let covered = all
-            .iter()
-            .any(|other| other != r && r.starts_with(&format!("{}/", other)));
+        let covered = all.iter().any(|other| {
+            if other == r {
+                return false;
+            }
+            if other == "/" {
+                return r.starts_with('/');
+            }
+            r.starts_with(&format!("{}/", other))
+        });
         if covered {
             eprintln!("daemon: root {} is inside another root; skipping", r);
         }
@@ -237,6 +243,13 @@ fn cmd_stats(args: &[String], doctor: bool) -> i32 {
             }
             if doctor && resp["watch_overflow"].as_bool() == Some(true) {
                 eprintln!("doctor: WARNING — inotify queue overflowed; a re-walk is pending");
+                return 1;
+            }
+            if doctor && resp["watch_failures"].as_u64().unwrap_or(0) > 0 {
+                eprintln!(
+                    "doctor: WARNING — {} directories could not be watched; changes there are not tracked",
+                    resp["watch_failures"].as_u64().unwrap_or(0)
+                );
                 return 1;
             }
             0

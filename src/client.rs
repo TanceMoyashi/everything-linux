@@ -68,7 +68,7 @@ pub fn format_search_digest(resp: &serde_json::Value, query: &str, offset: u64) 
 
 pub fn format_stats(resp: &serde_json::Value) -> String {
     format!(
-        "everything-linux {}\nentries: {}\ndirs watched: {}\nroots: {}\nindex built: {}\nevents applied: {}\nwatch overflow: {}\nrefreshing: {}\nwatcher alive: {}\nuptime: {}s\n",
+        "everything-linux {}\nentries: {}\ndirs watched: {}\nroots: {}\nindex built: {}\nevents applied: {}\nwatch overflow: {}\nrefreshing: {}\nwatcher alive: {}\nwatch failures: {}\nuptime: {}s\n",
         resp["version"].as_str().unwrap_or("?"),
         resp["entries"].as_u64().unwrap_or(0),
         resp["dirs_watched"].as_u64().unwrap_or(0),
@@ -85,6 +85,7 @@ pub fn format_stats(resp: &serde_json::Value) -> String {
         resp["watch_overflow"].as_bool().unwrap_or(false),
         resp["refreshing"].as_bool().unwrap_or(false),
         resp["watcher_alive"].as_bool().unwrap_or(false),
+        resp["watch_failures"].as_u64().unwrap_or(0),
         resp["uptime_secs"].as_u64().unwrap_or(0),
     )
 }

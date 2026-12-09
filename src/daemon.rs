@@ -36,6 +36,9 @@ pub struct Shared {
     pub refreshing: AtomicBool,
     pub watcher_alive: AtomicBool,
     pub watched_dirs: AtomicUsize,
+    /// directories whose inotify watch registration failed during the
+    /// last reconcile (plus any since): their changes are not seen.
+    pub watch_failures: AtomicUsize,
 }
 
 pub fn run_daemon(opts: DaemonOpts) -> std::io::Result<()> {
@@ -99,6 +102,7 @@ pub fn run_daemon(opts: DaemonOpts) -> std::io::Result<()> {
         refreshing: AtomicBool::new(false),
         watcher_alive: AtomicBool::new(false),
         watched_dirs: AtomicUsize::new(0),
+        watch_failures: AtomicUsize::new(0),
     });
 
     // Bind under a restrictive umask so the socket is owner-only from
@@ -148,6 +152,13 @@ fn handle_connection(stream: UnixStream, shared: Arc<Shared>) {
     let mut writer = stream;
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() {
+        return;
+    }
+    // The reader is capped: a line that fills the cap without a
+    // newline is overlong, even if its prefix happens to parse.
+    if line.len() as u64 >= MAX_REQUEST_LINE && !line.ends_with('\n') {
+        let resp = serde_json::to_string(&SearchResponse::error("request line too long")).unwrap();
+        let _ = writeln!(writer, "{}", resp);
         return;
     }
     let resp = dispatch(line.trim(), &shared);
@@ -207,6 +218,7 @@ fn dispatch(line: &str, shared: &Shared) -> String {
                     watch_overflow: shared.watch_overflow.load(Ordering::Relaxed),
                     refreshing: shared.refreshing.load(Ordering::Relaxed),
                     watcher_alive: shared.watcher_alive.load(Ordering::Relaxed),
+                    watch_failures: shared.watch_failures.load(Ordering::Relaxed),
                     uptime_secs: shared.started.elapsed().as_secs(),
                 }
             };
@@ -228,20 +240,46 @@ fn dispatch(line: &str, shared: &Shared) -> String {
 /// before descending, in case it was swapped for a link). The start
 /// directory itself is not included in the returned entries. The
 /// daemon's own snapshot files are never indexed.
-fn watched_walk(watcher: &mut Watcher, root: &Path, snapshot_str: &str) -> Vec<Entry> {
+/// Returns (entries, watch_failures). A directory whose watch
+/// registration fails is still enumerated (best effort), but the
+/// failure is counted and surfaced via stats/doctor: its later
+/// changes will not be seen until the next reconcile.
+fn watched_walk(watcher: &mut Watcher, root: &Path, snapshot_str: &str) -> (Vec<Entry>, usize) {
+    use std::os::unix::fs::MetadataExt;
     let mut entries = Vec::new();
+    let mut failures = 0usize;
     let mut queue: VecDeque<PathBuf> = VecDeque::new();
     queue.push_back(root.to_path_buf());
     while let Some(d) = queue.pop_front() {
-        match fs::symlink_metadata(&d) {
+        let key_before = match fs::symlink_metadata(&d) {
             Ok(md) => {
                 if !md.file_type().is_dir() {
                     continue;
                 }
+                (md.dev(), md.ino())
             }
             Err(_) => continue,
+        };
+        if !watcher.add_watch(&d) {
+            failures += 1;
         }
-        watcher.add_watch(&d);
+        // Re-check identity after registration: if the path was
+        // swapped (e.g. for a symlink or another directory) between
+        // the check, the watch registration, and now, the watch and
+        // the enumeration could refer to different inodes. Drop the
+        // watch and skip descending in that case.
+        match fs::symlink_metadata(&d) {
+            Ok(md) => {
+                if !md.file_type().is_dir() || (md.dev(), md.ino()) != key_before {
+                    watcher.forget_below(&d.to_string_lossy());
+                    continue;
+                }
+            }
+            Err(_) => {
+                watcher.forget_below(&d.to_string_lossy());
+                continue;
+            }
+        }
         let rd = match fs::read_dir(&d) {
             Ok(r) => r,
             Err(_) => continue,
@@ -261,22 +299,34 @@ fn watched_walk(watcher: &mut Watcher, root: &Path, snapshot_str: &str) -> Vec<E
             }
         }
     }
-    entries
+    (entries, failures)
 }
 
 /// Full re-walk of all roots: rebuild entries and watches, persist a
 /// snapshot. Runs inside the watcher thread; disk I/O happens outside
 /// the index lock.
-fn reconcile(shared: &Shared, watcher: &mut Watcher) {
+fn reconcile(shared: &Shared, watcher: &mut Watcher, hard_reset: bool) {
     shared.refreshing.store(true, Ordering::Relaxed);
-    // Bookkeeping may be stale (e.g. IN_IGNORED lost in an overflow):
-    // rebuild it from scratch. Re-adding a watch on an inode the
-    // kernel already watches returns its existing wd, so this is safe.
-    watcher.clear_maps();
-    let mut all_entries = Vec::new();
-    for r in &shared.roots {
-        all_entries.extend(watched_walk(watcher, Path::new(r), &shared.snapshot_str));
+    if hard_reset {
+        // Overflow recovery: watches on subtrees that moved out of
+        // the roots (and whose events were lost) must be removed from
+        // the kernel, not just from our maps, or they leak watch
+        // budget forever.
+        watcher.remove_all_watches();
+    } else {
+        // Bookkeeping may be stale: rebuild it from scratch.
+        // Re-adding a watch on an inode the kernel already watches
+        // returns its existing wd, so this is safe.
+        watcher.clear_maps();
     }
+    let mut all_entries = Vec::new();
+    let mut failures = 0usize;
+    for r in &shared.roots {
+        let (entries, f) = watched_walk(watcher, Path::new(r), &shared.snapshot_str);
+        all_entries.extend(entries);
+        failures += f;
+    }
+    shared.watch_failures.store(failures, Ordering::Relaxed);
     {
         let mut idx = shared.index.write().unwrap();
         idx.entries = all_entries;
@@ -311,9 +361,13 @@ fn is_snapshot_path(shared: &Shared, path: &str) -> bool {
 /// True when `path` is a proper descendant of one of the roots.
 fn under_roots(shared: &Shared, path: &str) -> bool {
     shared.roots.iter().any(|r| {
-        path.len() > r.len()
-            && path.starts_with(r.as_str())
-            && path.as_bytes()[r.len()] == b'/'
+        if r == "/" {
+            path.len() > 1 && path.starts_with('/')
+        } else {
+            path.len() > r.len()
+                && path.starts_with(r.as_str())
+                && path.as_bytes()[r.len()] == b'/'
+        }
     })
 }
 
@@ -336,24 +390,46 @@ fn apply_event(shared: &Shared, watcher: &mut Watcher, ev: &Event) -> bool {
         return false;
     }
     if ev.name.is_none() && ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
+        use std::os::unix::fs::MetadataExt;
         // Resolve the directory through the watch map *now*: the path
         // recorded at decode time can be stale (rename forth and back
-        // inside one read batch).
-        let dir = watcher
-            .dir_for_wd(ev.wd)
-            .unwrap_or_else(|| ev.dir.clone());
-        if ev.mask & libc::IN_MOVE_SELF != 0 && Path::new(&dir).is_dir() {
-            // The directory still lives at its recorded path (it was
-            // renamed back, or the parent events already fixed the
-            // bookkeeping). The watch follows the inode; keep it.
-            return false;
+        // inside one read batch). Compare inodes, not just existence:
+        // the recorded path may have been reused by a *different*
+        // directory after ours moved away.
+        let (dir, key) = match watcher.entry_for_wd(ev.wd) {
+            Some((d, k)) => (d, Some(k)),
+            None => (ev.dir.clone(), None),
+        };
+        let current = fs::symlink_metadata(&dir)
+            .ok()
+            .filter(|m| m.file_type().is_dir())
+            .map(|m| (m.dev(), m.ino()));
+        match (key, current) {
+            (Some(k), Some(c)) if k == c => {
+                // Our directory still lives at its recorded path
+                // (renamed back, or parent events already fixed the
+                // bookkeeping). The watch follows the inode; keep it.
+                return false;
+            }
+            (Some(_), Some(_)) => {
+                // The path now hosts a different directory. Entries
+                // at this path belong to the replacement and are
+                // handled by the parent watch's events; only drop
+                // our (dead) watch bookkeeping.
+                watcher.forget_below(&dir);
+                return false;
+            }
+            _ => {
+                // Gone from the recorded path (moved out of the
+                // watched tree, or deleted).
+                {
+                    let mut idx = shared.index.write().unwrap();
+                    idx.remove_path(&dir);
+                }
+                watcher.forget_below(&dir);
+                return true;
+            }
         }
-        {
-            let mut idx = shared.index.write().unwrap();
-            idx.remove_path(&dir);
-        }
-        watcher.forget_below(&dir);
-        return true;
     }
     let path = match ev.path() {
         Some(p) => p,
@@ -366,7 +442,13 @@ fn apply_event(shared: &Shared, watcher: &mut Watcher, ev: &Event) -> bool {
         if ev.is_dir {
             // Walk first (registers watches, reads the current state),
             // then merge under the lock.
-            let mut entries = watched_walk(watcher, Path::new(&path), &shared.snapshot_str);
+            let (mut entries, failures) =
+                watched_walk(watcher, Path::new(&path), &shared.snapshot_str);
+            if failures > 0 {
+                shared
+                    .watch_failures
+                    .fetch_add(failures, Ordering::Relaxed);
+            }
             if let Some(e) = Entry::from_fs(Path::new(&path)) {
                 entries.insert(0, e);
             }
@@ -408,7 +490,7 @@ fn watcher_loop(shared: Arc<Shared>, refresh_interval: Duration) {
             return;
         }
     };
-    reconcile(&shared, &mut watcher);
+    reconcile(&shared, &mut watcher, false);
     shared.watcher_alive.store(true, Ordering::Relaxed);
     let mut last_snapshot = Instant::now();
     let mut last_refresh = Instant::now();
@@ -430,7 +512,11 @@ fn watcher_loop(shared: Arc<Shared>, refresh_interval: Duration) {
                 .watched_dirs
                 .store(watcher.watched_dirs(), Ordering::Relaxed);
             if overflow {
-                reconcile(&shared, &mut watcher);
+                // Drain events queued before the reset: they may
+                // carry watch descriptors that are about to be
+                // removed and reissued for different directories.
+                let _ = watcher.poll_events(0);
+                reconcile(&shared, &mut watcher, true);
                 shared.watch_overflow.store(false, Ordering::Relaxed);
                 dirty = false;
                 last_snapshot = Instant::now();
@@ -443,7 +529,7 @@ fn watcher_loop(shared: Arc<Shared>, refresh_interval: Duration) {
             last_snapshot = Instant::now();
         }
         if refresh_interval > Duration::ZERO && last_refresh.elapsed() >= refresh_interval {
-            reconcile(&shared, &mut watcher);
+            reconcile(&shared, &mut watcher, false);
             last_refresh = Instant::now();
             last_snapshot = Instant::now();
             dirty = false;

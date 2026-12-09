@@ -75,8 +75,15 @@ daemon (which must be running, on the default socket path). Tools:
 - Pseudo filesystems (`/proc`, `/sys`, …) are out of scope: choose
   roots that hold real files.
 - File names that are not valid UTF-8 are indexed under a lossy
-  UTF-8 rendering of the path. They remain searchable, but
-  byte-exact identity is not guaranteed — a known 0.1 limitation.
+  UTF-8 rendering of the path. They remain searchable in the static
+  index, but byte-exact identity is not guaranteed, and live updates
+  for such names can be missed (event handling works with the lossy
+  rendering). Two different byte-level names that render to the
+  same string share one index key. A known 0.1 limitation.
+- If the same directory is visible at several paths (bind mounts),
+  inotify reports it under one watch: updates are attributed to the
+  most recently registered path, and the other aliases go stale
+  until the next re-walk.
 
 ## Status
 
