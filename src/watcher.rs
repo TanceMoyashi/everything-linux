@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const WATCH_MASK: u32 = libc::IN_CREATE
     | libc::IN_DELETE
@@ -70,10 +70,6 @@ impl Watcher {
         self.wd_to_dir.len()
     }
 
-    pub fn dir_for_wd(&self, wd: i32) -> Option<String> {
-        self.wd_to_dir.get(&wd).map(|(p, _)| p.clone())
-    }
-
     pub fn entry_for_wd(&self, wd: i32) -> Option<(String, DirKey)> {
         self.wd_to_dir.get(&wd).cloned()
     }
@@ -137,16 +133,6 @@ impl Watcher {
         self.fd = nfd;
         self.clear_maps();
         Ok(())
-    }
-
-    pub fn add_watches(&mut self, dirs: &[PathBuf]) -> usize {
-        let mut added = 0;
-        for d in dirs {
-            if self.add_watch(d) {
-                added += 1;
-            }
-        }
-        added
     }
 
     /// Forget watches at or below `dir` (the kernel drops watches of

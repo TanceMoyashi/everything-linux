@@ -22,6 +22,8 @@ pub struct Query {
     pub exts: Vec<String>,
     pub regex: Option<Regex>,
     pub case_sensitive: bool,
+    /// the query as given, kept for logging/debugging
+    #[allow(dead_code)]
     pub raw: String,
 }
 

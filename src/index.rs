@@ -77,7 +77,10 @@ pub fn now_unix() -> i64 {
 
 /// Walk one root, returning (entries, directories-including-root).
 /// Unreadable directories are skipped silently (counted in `errors`).
-/// Symlinks are not followed.
+/// Symlinks are not followed. This is the watch-less build path used
+/// by `Index::build` (kept for tests and as a utility); the daemon
+/// itself walks with `watched_walk` so watches come first.
+#[allow(dead_code)]
 pub fn walk_root(root: &Path) -> (Vec<Entry>, Vec<PathBuf>, u64) {
     let mut entries = Vec::new();
     let mut dirs = Vec::new();
@@ -123,7 +126,8 @@ pub struct SearchOutcome {
 }
 
 impl Index {
-    /// Full build over all roots.
+    /// Full build over all roots (watch-less; see `walk_root`).
+    #[allow(dead_code)]
     pub fn build(roots: &[String]) -> Index {
         let mut idx = Index {
             entries: Vec::new(),
