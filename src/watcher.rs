@@ -119,18 +119,24 @@ impl Watcher {
         true
     }
 
-    /// Remove every kernel watch and clear the bookkeeping. Used by
-    /// overflow recovery: watches on subtrees that moved out of the
-    /// roots (whose events were lost in the overflow) would otherwise
-    /// leak kernel watch budget forever.
-    pub fn remove_all_watches(&mut self) {
-        let wds: Vec<i32> = self.wd_to_dir.keys().cloned().collect();
-        for wd in wds {
-            unsafe {
-                libc::inotify_rm_watch(self.fd, wd);
-            }
+    /// Recreate the inotify instance: closing the fd destroys every
+    /// kernel watch and the pending event queue with it. Used by
+    /// reconcile: watches on subtrees that moved out of the roots
+    /// (whose events were never processed) are invisible to our maps,
+    /// so removing watches one by one cannot reach them — only a
+    /// fresh instance guarantees a clean slate. The caller re-walks
+    /// and re-registers everything immediately afterwards.
+    pub fn recreate(&mut self) -> std::io::Result<()> {
+        let nfd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if nfd < 0 {
+            return Err(std::io::Error::last_os_error());
         }
+        unsafe {
+            libc::close(self.fd);
+        }
+        self.fd = nfd;
         self.clear_maps();
+        Ok(())
     }
 
     pub fn add_watches(&mut self, dirs: &[PathBuf]) -> usize {

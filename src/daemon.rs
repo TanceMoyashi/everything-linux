@@ -39,6 +39,9 @@ pub struct Shared {
     /// directories whose inotify watch registration failed during the
     /// last reconcile (plus any since): their changes are not seen.
     pub watch_failures: AtomicUsize,
+    /// set when a root itself was replaced/moved: only a reconcile
+    /// can heal that (a root has no watched parent to report it).
+    pub needs_reconcile: AtomicBool,
 }
 
 pub fn run_daemon(opts: DaemonOpts) -> std::io::Result<()> {
@@ -103,6 +106,7 @@ pub fn run_daemon(opts: DaemonOpts) -> std::io::Result<()> {
         watcher_alive: AtomicBool::new(false),
         watched_dirs: AtomicUsize::new(0),
         watch_failures: AtomicUsize::new(0),
+        needs_reconcile: AtomicBool::new(false),
     });
 
     // Bind under a restrictive umask so the socket is owner-only from
@@ -150,17 +154,19 @@ fn handle_connection(stream: UnixStream, shared: Arc<Shared>) {
     })
     .take(MAX_REQUEST_LINE);
     let mut writer = stream;
-    let mut line = String::new();
-    if reader.read_line(&mut line).is_err() {
+    // Read raw bytes, not a String: read_line would fail outright
+    // when the cap cuts a multi-byte UTF-8 character in half, and we
+    // want to answer "too long" cleanly in that case too.
+    let mut raw: Vec<u8> = Vec::new();
+    if reader.read_until(b'\n', &mut raw).is_err() {
         return;
     }
-    // The reader is capped: a line that fills the cap without a
-    // newline is overlong, even if its prefix happens to parse.
-    if line.len() as u64 >= MAX_REQUEST_LINE && !line.ends_with('\n') {
+    if raw.len() as u64 >= MAX_REQUEST_LINE && !raw.ends_with(b"\n") {
         let resp = serde_json::to_string(&SearchResponse::error("request line too long")).unwrap();
         let _ = writeln!(writer, "{}", resp);
         return;
     }
+    let line = String::from_utf8_lossy(&raw);
     let resp = dispatch(line.trim(), &shared);
     let _ = writeln!(writer, "{}", resp);
 }
@@ -305,19 +311,16 @@ fn watched_walk(watcher: &mut Watcher, root: &Path, snapshot_str: &str) -> (Vec<
 /// Full re-walk of all roots: rebuild entries and watches, persist a
 /// snapshot. Runs inside the watcher thread; disk I/O happens outside
 /// the index lock.
-fn reconcile(shared: &Shared, watcher: &mut Watcher, hard_reset: bool) {
+fn reconcile(shared: &Shared, watcher: &mut Watcher) {
     shared.refreshing.store(true, Ordering::Relaxed);
-    if hard_reset {
-        // Overflow recovery: watches on subtrees that moved out of
-        // the roots (and whose events were lost) must be removed from
-        // the kernel, not just from our maps, or they leak watch
-        // budget forever.
-        watcher.remove_all_watches();
-    } else {
-        // Bookkeeping may be stale: rebuild it from scratch.
-        // Re-adding a watch on an inode the kernel already watches
-        // returns its existing wd, so this is safe.
-        watcher.clear_maps();
+    // Start from a fresh inotify instance: closing the old fd drops
+    // every kernel watch — including watches on subtrees that moved
+    // out of the roots without our maps ever learning about it — and
+    // discards the stale event queue. The walk below re-registers
+    // everything it enumerates, so coverage is rebuilt exactly from
+    // the current state of the tree.
+    if let Err(e) = watcher.recreate() {
+        eprintln!("everything-linux: inotify recreate failed: {}", e);
     }
     let mut all_entries = Vec::new();
     let mut failures = 0usize;
@@ -415,8 +418,13 @@ fn apply_event(shared: &Shared, watcher: &mut Watcher, ev: &Event) -> bool {
                 // The path now hosts a different directory. Entries
                 // at this path belong to the replacement and are
                 // handled by the parent watch's events; only drop
-                // our (dead) watch bookkeeping.
+                // our (dead) watch bookkeeping. Exception: when the
+                // replaced directory is a root, there is no watched
+                // parent — ask the watcher loop for a reconcile.
                 watcher.forget_below(&dir);
+                if shared.roots.iter().any(|r| *r == dir) {
+                    shared.needs_reconcile.store(true, Ordering::Relaxed);
+                }
                 return false;
             }
             _ => {
@@ -427,6 +435,9 @@ fn apply_event(shared: &Shared, watcher: &mut Watcher, ev: &Event) -> bool {
                     idx.remove_path(&dir);
                 }
                 watcher.forget_below(&dir);
+                if shared.roots.iter().any(|r| *r == dir) {
+                    shared.needs_reconcile.store(true, Ordering::Relaxed);
+                }
                 return true;
             }
         }
@@ -490,12 +501,18 @@ fn watcher_loop(shared: Arc<Shared>, refresh_interval: Duration) {
             return;
         }
     };
-    reconcile(&shared, &mut watcher, false);
+    reconcile(&shared, &mut watcher);
     shared.watcher_alive.store(true, Ordering::Relaxed);
     let mut last_snapshot = Instant::now();
     let mut last_refresh = Instant::now();
     let mut dirty = false;
     loop {
+        if shared.needs_reconcile.swap(false, Ordering::Relaxed) {
+            reconcile(&shared, &mut watcher);
+            last_refresh = Instant::now();
+            last_snapshot = Instant::now();
+            dirty = false;
+        }
         let events = watcher.poll_events(500);
         shared
             .watched_dirs
@@ -512,11 +529,9 @@ fn watcher_loop(shared: Arc<Shared>, refresh_interval: Duration) {
                 .watched_dirs
                 .store(watcher.watched_dirs(), Ordering::Relaxed);
             if overflow {
-                // Drain events queued before the reset: they may
-                // carry watch descriptors that are about to be
-                // removed and reissued for different directories.
-                let _ = watcher.poll_events(0);
-                reconcile(&shared, &mut watcher, true);
+                // reconcile recreates the inotify instance, which
+                // discards the stale queue along with the watches.
+                reconcile(&shared, &mut watcher);
                 shared.watch_overflow.store(false, Ordering::Relaxed);
                 dirty = false;
                 last_snapshot = Instant::now();
@@ -529,7 +544,7 @@ fn watcher_loop(shared: Arc<Shared>, refresh_interval: Duration) {
             last_snapshot = Instant::now();
         }
         if refresh_interval > Duration::ZERO && last_refresh.elapsed() >= refresh_interval {
-            reconcile(&shared, &mut watcher, false);
+            reconcile(&shared, &mut watcher);
             last_refresh = Instant::now();
             last_snapshot = Instant::now();
             dirty = false;

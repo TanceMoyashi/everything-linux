@@ -58,8 +58,9 @@ fn handle(msg: &Value, socket: &PathBuf) -> Option<Value> {
             "error": { "code": -32600, "message": "invalid request: not a JSON object" }
         }));
     }
-    if let Some(v) = msg.get("jsonrpc") {
-        if v.as_str() != Some("2.0") {
+    match msg.get("jsonrpc") {
+        Some(v) if v.as_str() == Some("2.0") => {}
+        _ => {
             return Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -106,6 +107,17 @@ fn handle(msg: &Value, socket: &PathBuf) -> Option<Value> {
         "tools/call" => {
             let id = id?;
             let name = msg["params"]["name"].as_str().unwrap_or("");
+            // An explicitly present `arguments` must be an object
+            // (null included); an absent one is fine and means {}.
+            if let Some(a) = msg["params"].get("arguments") {
+                if !a.is_object() {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "arguments must be an object" }
+                    }));
+                }
+            }
             let args = msg["params"]["arguments"].clone();
             match call_tool(name, &args, socket) {
                 Ok(result) => Some(json!({"jsonrpc": "2.0", "id": id, "result": result})),
