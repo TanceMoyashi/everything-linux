@@ -1,0 +1,15 @@
+[package]
+name = "everything-linux"
+version = "0.1.1"
+edition = "2021"
+license = "Apache-2.0"
+description = "Instant filename search for Linux CLI and AI agents, with a resident inotify-updated index and an MCP interface. An original implementation inspired by Everything (voidtools)."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+regex = "1"
+
+[profile.release]
+debug = false

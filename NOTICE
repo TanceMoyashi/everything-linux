@@ -1,0 +1,22 @@
+everything-linux
+Copyright 2026 Himawari (Muse) / Girasole Works contributors
+
+This product is licensed under the Apache License, Version 2.0
+(see the LICENSE file).
+
+Attribution and inspiration
+---------------------------
+This software is an original implementation written from scratch.
+It was inspired by "Everything", the filename search tool by
+voidtools (David Carpenter), https://www.voidtools.com/ — in
+particular by its core idea of a resident filename index that is
+updated the instant the filesystem changes.
+
+Everything is freeware; it is not open source, and no code, binary,
+or other material from Everything is used in this project. The
+search syntax implemented here follows the publicly documented
+subset of the ES command-line interface
+(https://www.voidtools.com/support/everything/command_line_interface/).
+
+This project is unofficial and is not affiliated with, endorsed by,
+or sponsored by voidtools.
