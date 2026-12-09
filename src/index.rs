@@ -35,20 +35,16 @@ impl Entry {
     }
 
     /// Extension without the dot, lowercased ("" when none).
-    pub fn ext_lower(&self) -> &str {
+    ///
+    /// Computed from the original-case name and folded afterwards:
+    /// slicing the pre-folded `lower` copy by byte offsets taken from
+    /// the original string is unsafe, because Unicode case folding can
+    /// change byte lengths (e.g. `K` -> `k`, `İ` -> `i̇`).
+    pub fn ext_lower(&self) -> String {
         let name = self.name();
         match name.rfind('.') {
-            Some(0) | None => "",
-            Some(i) => {
-                // `lower` has the same byte layout for ASCII dots; find the
-                // dot in the lowercase copy to return a lowercase slice.
-                let lname_start = self.lower.len() - name.len();
-                let lname = &self.lower[lname_start..];
-                match lname.rfind('.') {
-                    Some(j) => &lname[j + 1..],
-                    None => "",
-                }
-            }
+            Some(0) | None => String::new(),
+            Some(i) => name[i + 1..].to_lowercase(),
         }
     }
 
@@ -138,12 +134,18 @@ impl Index {
             let (entries, _dirs, _err) = walk_root(Path::new(r));
             idx.entries.extend(entries);
         }
-        idx.sort_entries();
+        idx.dedup_entries();
         idx
     }
 
     pub fn sort_entries(&mut self) {
         self.entries.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+
+    /// Sort and drop duplicate paths (possible when roots overlap).
+    pub fn dedup_entries(&mut self) {
+        self.sort_entries();
+        self.entries.dedup_by(|a, b| a.path == b.path);
     }
 
     /// Insert or replace the entry for `path` from the filesystem.
@@ -173,17 +175,13 @@ impl Index {
             .retain(|e| e.path != path && !e.path.starts_with(&prefix));
     }
 
-    /// Replace the subtree below `dir` (inclusive) with a fresh walk.
-    /// Used when a directory appears (create / move-in / rename target).
-    pub fn refresh_subtree(&mut self, dir: &Path) -> Vec<PathBuf> {
-        let key = dir.to_string_lossy().into_owned();
-        self.remove_path(&key);
-        let (entries, dirs, _err) = walk_root(dir);
-        if let Some(e) = Entry::from_fs(dir) {
-            self.entries.push(e);
-        }
+    /// Replace everything at or below `dir` with freshly walked
+    /// `entries` (which must include the entry for `dir` itself when it
+    /// exists). The walk itself happens outside the index lock, in the
+    /// daemon, so disk I/O never blocks searches.
+    pub fn replace_subtree(&mut self, dir: &str, entries: Vec<Entry>) {
+        self.remove_path(dir);
         self.entries.extend(entries);
-        dirs
     }
 
     pub fn search(&self, q: &Query, limit: usize, offset: usize) -> SearchOutcome {
@@ -228,9 +226,18 @@ impl Index {
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = file.with_extension("tmp");
+        // Unique tmp name per process (two daemons sharing a data dir
+        // must not corrupt each other's snapshot) and owner-only mode:
+        // the snapshot lists every indexed path on the machine.
+        let tmp = file.with_extension(format!("tmp{}", std::process::id()));
         {
-            let mut f = fs::File::create(&tmp)?;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
             f.write_all(&buf)?;
             f.sync_all()?;
         }
@@ -239,28 +246,69 @@ impl Index {
     }
 
     pub fn load(file: &Path) -> io::Result<Index> {
+        // Cap the read: a corrupt or hostile snapshot must not exhaust
+        // memory before we can validate it.
+        const MAX_SNAPSHOT: u64 = 512 * 1024 * 1024;
         let mut data = Vec::new();
-        fs::File::open(file)?.read_to_end(&mut data)?;
+        let read = fs::File::open(file)?
+            .take(MAX_SNAPSHOT + 1)
+            .read_to_end(&mut data)?;
+        if read as u64 > MAX_SNAPSHOT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot too large",
+            ));
+        }
         let mut cur = Cursor { data: &data, pos: 0 };
         if cur.take(4)? != b"EVLX" || cur.u8()? != 1 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad snapshot"));
         }
+        // Sanity-check counts against the bytes that remain before
+        // trusting them as allocation sizes. A root needs at least
+        // 4 (len) bytes; an entry at least 4+8+8+1 = 21 bytes.
         let nroots = cur.u32()? as usize;
+        if nroots > cur.remaining() / 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot root count out of range",
+            ));
+        }
         let mut roots = Vec::with_capacity(nroots);
         for _ in 0..nroots {
             let len = cur.u32()? as usize;
-            roots.push(String::from_utf8_lossy(cur.take(len)?).into_owned());
+            roots.push(strict_utf8(cur.take(len)?)?);
         }
         let built_unix = cur.i64()?;
         let n = cur.u64()? as usize;
+        if n > cur.remaining() / 21 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot entry count out of range",
+            ));
+        }
         let mut entries = Vec::with_capacity(n);
         for _ in 0..n {
             let len = cur.u32()? as usize;
-            let path = String::from_utf8_lossy(cur.take(len)?).into_owned();
+            let path = strict_utf8(cur.take(len)?)?;
             let size = cur.u64()?;
             let mtime = cur.i64()?;
-            let is_dir = cur.u8()? != 0;
+            let is_dir = match cur.u8()? {
+                0 => false,
+                1 => true,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "snapshot is_dir out of range",
+                    ))
+                }
+            };
             entries.push(Entry::new(path, size, mtime, is_dir));
+        }
+        if cur.pos != data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot has trailing bytes",
+            ));
         }
         Ok(Index {
             entries,
@@ -270,18 +318,30 @@ impl Index {
     }
 }
 
+fn strict_utf8(bytes: &[u8]) -> io::Result<String> {
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "snapshot path not UTF-8"))
+}
+
 struct Cursor<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Cursor<'a> {
+    fn remaining(&self) -> usize {
+        self.data.len() - self.pos
+    }
     fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
-        if self.pos + n > self.data.len() {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "snapshot offset"))?;
+        if end > self.data.len() {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "snapshot"));
         }
-        let s = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let s = &self.data[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
     fn u8(&mut self) -> io::Result<u8> {
@@ -348,9 +408,47 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_rejects_absurd_counts() {
+        // header + 0 roots + built + entry_count = u64::MAX, no payload
+        let mut data = Vec::new();
+        data.extend_from_slice(b"EVLX");
+        data.push(1u8);
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0i64.to_le_bytes());
+        data.extend_from_slice(&u64::MAX.to_le_bytes());
+        let f = std::env::temp_dir().join("evlx-test-corrupt.bin");
+        fs::write(&f, &data).unwrap();
+        assert!(Index::load(&f).is_err());
+        let _ = fs::remove_file(&f);
+    }
+
+    #[test]
+    fn build_walks_temp_tree_without_duplicates() {
+        let base = std::env::temp_dir().join("evlx-test-tree");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub")).unwrap();
+        fs::write(base.join("a.txt"), b"x").unwrap();
+        fs::write(base.join("sub/b.txt"), b"y").unwrap();
+        let idx = Index::build(&[base.to_string_lossy().into_owned()]);
+        let paths: Vec<&str> = idx.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths.len(), 3, "entries: {:?}", paths);
+        assert!(paths.iter().filter(|p| p.ends_with("sub")).count() == 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn ext_lower_cases() {
         assert_eq!(Entry::new("/a/B.TAR.GZ".into(), 0, 0, false).ext_lower(), "gz");
         assert_eq!(Entry::new("/a/.bashrc".into(), 0, 0, false).ext_lower(), "");
         assert_eq!(Entry::new("/a/noext".into(), 0, 0, false).ext_lower(), "");
+    }
+
+    #[test]
+    fn ext_lower_unicode_no_panic() {
+        // Case folding changes byte lengths for these names; ext
+        // extraction must not slice at stale offsets.
+        assert_eq!(Entry::new("/é/K.rs".into(), 0, 0, false).ext_lower(), "rs");
+        assert_eq!(Entry::new("/a.İİ".into(), 0, 0, false).ext_lower(), "i\u{307}i\u{307}");
+        assert_eq!(Entry::new("/é/ファイル.rs".into(), 0, 0, false).ext_lower(), "rs");
     }
 }

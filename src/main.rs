@@ -18,7 +18,13 @@ use std::path::PathBuf;
 use std::process::exit;
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // args_os + lossy conversion: valid non-UTF-8 paths must not
+    // panic the CLI before it can even parse the subcommand. (Index
+    // paths are stored as lossy UTF-8 strings throughout; see README.)
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     let code = real_main(&args);
     exit(code);
 }
@@ -45,7 +51,8 @@ fn real_main(args: &[String]) -> i32 {
     match args[0].as_str() {
         "daemon" => cmd_daemon(&args[1..]),
         "search" => cmd_search(&args[1..]),
-        "stats" | "doctor" => cmd_stats(&args[1..]),
+        "stats" => cmd_stats(&args[1..], false),
+        "doctor" => cmd_stats(&args[1..], true),
         "mcp" => mcp::run_mcp(),
         "--version" | "-V" => {
             println!("everything-linux {}", env!("CARGO_PKG_VERSION"));
@@ -109,7 +116,7 @@ fn cmd_daemon(args: &[String]) -> i32 {
         roots.push(paths::default_root());
     }
     // Canonicalize roots so index paths and inotify paths agree.
-    let roots: Vec<String> = roots
+    let mut roots: Vec<String> = roots
         .iter()
         .map(|r| {
             std::fs::canonicalize(r)
@@ -117,6 +124,20 @@ fn cmd_daemon(args: &[String]) -> i32 {
                 .unwrap_or_else(|_| r.clone())
         })
         .collect();
+    roots.sort();
+    roots.dedup();
+    // Drop roots contained in another root: their entries would be
+    // indexed twice.
+    let all = roots.clone();
+    roots.retain(|r| {
+        let covered = all
+            .iter()
+            .any(|other| other != r && r.starts_with(&format!("{}/", other)));
+        if covered {
+            eprintln!("daemon: root {} is inside another root; skipping", r);
+        }
+        !covered
+    });
     match daemon::run_daemon(daemon::DaemonOpts {
         roots,
         socket,
@@ -193,7 +214,7 @@ fn cmd_search(args: &[String]) -> i32 {
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&resp).unwrap());
             } else {
-                print!("{}", client::format_search_digest(&resp, &q));
+                print!("{}", client::format_search_digest(&resp, &q, offset as u64));
             }
             0
         }
@@ -204,12 +225,20 @@ fn cmd_search(args: &[String]) -> i32 {
     }
 }
 
-fn cmd_stats(args: &[String]) -> i32 {
+fn cmd_stats(args: &[String], doctor: bool) -> i32 {
     let (socket, _rest) = take_socket(args);
     let req = serde_json::json!({"cmd": "stats"});
     match client::request(&socket, &req) {
         Ok(resp) => {
             print!("{}", client::format_stats(&resp));
+            if doctor && resp["watcher_alive"].as_bool() != Some(true) {
+                eprintln!("doctor: WARNING — the inotify watcher is not running; results may be stale");
+                return 1;
+            }
+            if doctor && resp["watch_overflow"].as_bool() == Some(true) {
+                eprintln!("doctor: WARNING — inotify queue overflowed; a re-walk is pending");
+                return 1;
+            }
             0
         }
         Err(e) => {

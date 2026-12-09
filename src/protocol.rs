@@ -65,5 +65,6 @@ pub struct StatsResponse {
     pub events_applied: u64,
     pub watch_overflow: bool,
     pub refreshing: bool,
+    pub watcher_alive: bool,
     pub uptime_secs: u64,
 }

@@ -16,6 +16,12 @@ pub const WATCH_MASK: u32 = libc::IN_CREATE
 
 #[derive(Debug, Clone)]
 pub struct Event {
+    /// watch descriptor the event arrived on
+    pub wd: i32,
+    /// directory path as recorded for `wd` at decode time. For
+    /// *_SELF events this may be stale by the time the event is
+    /// applied (the directory can have been renamed again); resolve
+    /// through `Watcher::dir_for_wd` at apply time instead.
     pub dir: String,
     pub name: Option<String>,
     pub mask: u32,
@@ -24,7 +30,16 @@ pub struct Event {
 
 impl Event {
     pub fn path(&self) -> Option<String> {
-        self.name.as_ref().map(|n| format!("{}/{}", self.dir, n))
+        self.name.as_ref().map(|n| join_path(&self.dir, n))
+    }
+}
+
+/// Join a directory and a name without producing `//name` for `/`.
+pub fn join_path(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{}{}", dir, name)
+    } else {
+        format!("{}/{}", dir, name)
     }
 }
 
@@ -51,6 +66,20 @@ impl Watcher {
         self.wd_to_dir.len()
     }
 
+    pub fn dir_for_wd(&self, wd: i32) -> Option<String> {
+        self.wd_to_dir.get(&wd).cloned()
+    }
+
+    /// Drop all bookkeeping without touching kernel watches. Used
+    /// before a full re-walk (e.g. after a queue overflow, where
+    /// IN_IGNORED events may have been lost): the re-walk re-registers
+    /// every directory it finds, and `inotify_add_watch` on an
+    /// already-watched inode simply returns its existing wd.
+    pub fn clear_maps(&mut self) {
+        self.wd_to_dir.clear();
+        self.dir_to_wd.clear();
+    }
+
     pub fn add_watch(&mut self, dir: &Path) -> bool {
         let key = dir.to_string_lossy().into_owned();
         if self.dir_to_wd.contains_key(&key) {
@@ -64,7 +93,15 @@ impl Watcher {
         if wd < 0 {
             return false;
         }
-        self.wd_to_dir.insert(wd, key.clone());
+        // The kernel returns the existing wd when the inode is already
+        // watched under another path (renames, bind mounts). The watch
+        // follows the inode, so the newest path wins and the stale
+        // alias is dropped from the reverse map.
+        if let Some(old) = self.wd_to_dir.insert(wd, key.clone()) {
+            if old != key {
+                self.dir_to_wd.remove(&old);
+            }
+        }
         self.dir_to_wd.insert(key, wd);
         true
     }
@@ -138,6 +175,7 @@ impl Watcher {
             };
             if mask & libc::IN_Q_OVERFLOW != 0 {
                 out.push(Event {
+                    wd,
                     dir: String::new(),
                     name: None,
                     mask,
@@ -147,6 +185,7 @@ impl Watcher {
                 self.forget_wd(wd);
             } else if let Some(dir) = self.wd_to_dir.get(&wd) {
                 out.push(Event {
+                    wd,
                     dir: dir.clone(),
                     name,
                     mask,

@@ -30,7 +30,17 @@ pub fn run_mcp() -> i32 {
         }
         let msg: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                // JSON-RPC parse error: id is unknowable, hence null.
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("parse error: {}", e) }
+                });
+                let _ = writeln!(output, "{}", resp);
+                let _ = output.flush();
+                continue;
+            }
         };
         if let Some(resp) = handle(&msg, &socket) {
             let _ = writeln!(output, "{}", serde_json::to_string(&resp).unwrap());
@@ -40,8 +50,21 @@ pub fn run_mcp() -> i32 {
 }
 
 fn handle(msg: &Value, socket: &PathBuf) -> Option<Value> {
-    let method = msg["method"].as_str().unwrap_or("");
     let id = msg.get("id").cloned();
+    let method = match msg["method"].as_str() {
+        Some(m) => m,
+        None => {
+            // No usable method: an Invalid Request when the caller
+            // expects an answer, silence for notifications.
+            return id.map(|id| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32600, "message": "invalid request: method must be a string" }
+                })
+            });
+        }
+    };
     match method {
         "initialize" => id.map(|id| {
             json!({
@@ -69,8 +92,14 @@ fn handle(msg: &Value, socket: &PathBuf) -> Option<Value> {
             let id = id?;
             let name = msg["params"]["name"].as_str().unwrap_or("");
             let args = msg["params"]["arguments"].clone();
-            let result = call_tool(name, &args, socket);
-            Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+            match call_tool(name, &args, socket) {
+                Ok(result) => Some(json!({"jsonrpc": "2.0", "id": id, "result": result})),
+                Err(message) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": message }
+                })),
+            }
         }
         _ => {
             // Notifications and unknown methods without an id: ignore.
@@ -108,47 +137,61 @@ fn tool_defs() -> Value {
     ])
 }
 
-fn call_tool(name: &str, args: &Value, socket: &PathBuf) -> Value {
+/// Ok = CallToolResult; Err = JSON-RPC invalid-params message
+/// (unknown tool, wrong argument types). Daemon-side failures are
+/// tool results with isError, not protocol errors.
+fn call_tool(name: &str, args: &Value, socket: &PathBuf) -> Result<Value, String> {
     let req = match name {
         "search" => {
-            let q = args["query"].as_str().unwrap_or("");
+            let q = match args["query"].as_str() {
+                Some(q) => q,
+                None => return Err("search: 'query' must be a string".to_string()),
+            };
+            let limit = match args.get("limit") {
+                None => 50,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n <= 1000 => n,
+                    _ => return Err("search: 'limit' must be an integer in 0..=1000".to_string()),
+                },
+            };
+            let regex = match args.get("regex") {
+                None => false,
+                Some(v) => match v.as_bool() {
+                    Some(b) => b,
+                    None => return Err("search: 'regex' must be a boolean".to_string()),
+                },
+            };
             json!({
                 "cmd": "search",
                 "query": q,
-                "limit": args["limit"].as_u64().unwrap_or(50),
-                "regex": args["regex"].as_bool().unwrap_or(false)
+                "limit": limit,
+                "regex": regex
             })
         }
         "stats" => json!({"cmd": "stats"}),
-        other => {
-            return json!({
-                "content": [{ "type": "text", "text": format!("unknown tool: {}", other) }],
-                "isError": true
-            })
-        }
+        other => return Err(format!("unknown tool: {}", other)),
     };
     match client::request(socket, &req) {
         Ok(resp) => {
             if resp["ok"].as_bool() == Some(false) {
                 let err = resp["error"].as_str().unwrap_or("daemon error").to_string();
-                return json!({
+                return Ok(json!({
                     "content": [{ "type": "text", "text": err }],
                     "isError": true
-                });
+                }));
             }
             let text = if name == "search" {
-                client::format_search_digest(&resp, args["query"].as_str().unwrap_or(""))
+                client::format_search_digest(&resp, args["query"].as_str().unwrap_or(""), 0)
             } else {
                 client::format_stats(&resp)
             };
-            json!({
-                "content": [{ "type": "text", "text": text }],
-                "structuredContent": resp
-            })
+            Ok(json!({
+                "content": [{ "type": "text", "text": text }]
+            }))
         }
-        Err(e) => json!({
+        Err(e) => Ok(json!({
             "content": [{ "type": "text", "text": e }],
             "isError": true
-        }),
+        })),
     }
 }

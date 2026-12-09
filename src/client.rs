@@ -28,7 +28,8 @@ pub fn request(socket: &Path, req: &serde_json::Value) -> Result<serde_json::Val
 
 /// Render a search response as a compact digest: totals first, then one
 /// line per result, then a truncation note when results were cut.
-pub fn format_search_digest(resp: &serde_json::Value, query: &str) -> String {
+/// `offset` is how many hits were skipped before this page.
+pub fn format_search_digest(resp: &serde_json::Value, query: &str, offset: u64) -> String {
     let total = resp["total"].as_u64().unwrap_or(0);
     let took = resp["took_ms"].as_f64().unwrap_or(0.0);
     let results = resp["results"].as_array().cloned().unwrap_or_default();
@@ -56,9 +57,10 @@ pub fn format_search_digest(resp: &serde_json::Value, query: &str) -> String {
         }
     }
     if truncated {
+        let shown_end = offset + results.len() as u64;
         out.push_str(&format!(
             "… {} more — narrow the query or raise --limit\n",
-            total - results.len() as u64
+            total.saturating_sub(shown_end)
         ));
     }
     out
@@ -66,7 +68,7 @@ pub fn format_search_digest(resp: &serde_json::Value, query: &str) -> String {
 
 pub fn format_stats(resp: &serde_json::Value) -> String {
     format!(
-        "everything-linux {}\nentries: {}\ndirs watched: {}\nroots: {}\nindex built: {}\nevents applied: {}\nwatch overflow: {}\nrefreshing: {}\nuptime: {}s\n",
+        "everything-linux {}\nentries: {}\ndirs watched: {}\nroots: {}\nindex built: {}\nevents applied: {}\nwatch overflow: {}\nrefreshing: {}\nwatcher alive: {}\nuptime: {}s\n",
         resp["version"].as_str().unwrap_or("?"),
         resp["entries"].as_u64().unwrap_or(0),
         resp["dirs_watched"].as_u64().unwrap_or(0),
@@ -82,6 +84,7 @@ pub fn format_stats(resp: &serde_json::Value) -> String {
         resp["events_applied"].as_u64().unwrap_or(0),
         resp["watch_overflow"].as_bool().unwrap_or(false),
         resp["refreshing"].as_bool().unwrap_or(false),
+        resp["watcher_alive"].as_bool().unwrap_or(false),
         resp["uptime_secs"].as_u64().unwrap_or(0),
     )
 }

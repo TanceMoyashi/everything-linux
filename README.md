@@ -46,9 +46,10 @@ cargo build --release
 Search syntax is a subset of the ES command-line syntax documented at
 <https://www.voidtools.com/support/everything/command_line_interface/>:
 whitespace = AND, `"quoted phrases"`, `ext:` filters, and a regex
-mode. One deliberate simplification: plain terms match as substrings
+mode. Two deliberate simplifications: plain terms match as substrings
 of the **full path** (the original matches against the name unless
-the term contains a path separator).
+the term contains a path separator), and multiple `ext:` filters
+union into one OR set (substring terms are ANDed).
 
 ## MCP
 
@@ -73,6 +74,9 @@ daemon (which must be running, on the default socket path). Tools:
   were missed, and an inotify queue overflow triggers one immediately.
 - Pseudo filesystems (`/proc`, `/sys`, …) are out of scope: choose
   roots that hold real files.
+- File names that are not valid UTF-8 are indexed under a lossy
+  UTF-8 rendering of the path. They remain searchable, but
+  byte-exact identity is not guaranteed — a known 0.1 limitation.
 
 ## Status
 
