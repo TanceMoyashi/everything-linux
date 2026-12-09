@@ -90,7 +90,7 @@ fn handle(msg: &Value, socket: &PathBuf) -> Option<Value> {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
                     "serverInfo": {
-                        "name": "everything-linux",
+                        "name": "tutto",
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }

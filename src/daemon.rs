@@ -59,7 +59,7 @@ pub fn run_daemon(opts: DaemonOpts) -> std::io::Result<()> {
     let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
         eprintln!(
-            "everything-linux: another daemon is already running (lock {})",
+            "tutto: another daemon is already running (lock {})",
             lock_path.display()
         );
         std::process::exit(2);
@@ -72,7 +72,7 @@ pub fn run_daemon(opts: DaemonOpts) -> std::io::Result<()> {
                 let _ = std::fs::remove_file(&opts.socket);
             } else {
                 eprintln!(
-                    "everything-linux: {} exists and is not a socket; refusing to remove it",
+                    "tutto: {} exists and is not a socket; refusing to remove it",
                     opts.socket.display()
                 );
                 std::process::exit(2);
@@ -119,7 +119,7 @@ pub fn run_daemon(opts: DaemonOpts) -> std::io::Result<()> {
     };
     std::fs::set_permissions(&opts.socket, std::fs::Permissions::from_mode(0o600))?;
     eprintln!(
-        "everything-linux daemon: roots={:?} socket={}",
+        "tutto daemon: roots={:?} socket={}",
         opts.roots,
         opts.socket.display()
     );
@@ -320,7 +320,7 @@ fn reconcile(shared: &Shared, watcher: &mut Watcher) {
     // everything it enumerates, so coverage is rebuilt exactly from
     // the current state of the tree.
     if let Err(e) = watcher.recreate() {
-        eprintln!("everything-linux: inotify recreate failed: {}", e);
+        eprintln!("tutto: inotify recreate failed: {}", e);
     }
     let mut all_entries = Vec::new();
     let mut failures = 0usize;
@@ -497,7 +497,7 @@ fn watcher_loop(shared: Arc<Shared>, refresh_interval: Duration) {
         Ok(w) => w,
         Err(e) => {
             // watcher_alive stays false, which stats/doctor surface.
-            eprintln!("everything-linux: inotify init failed: {}", e);
+            eprintln!("tutto: inotify init failed: {}", e);
             return;
         }
     };

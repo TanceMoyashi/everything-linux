@@ -10,7 +10,7 @@ use crate::util::{fmt_size, fmt_time};
 pub fn request(socket: &Path, req: &serde_json::Value) -> Result<serde_json::Value, String> {
     let mut stream = UnixStream::connect(socket).map_err(|e| {
         format!(
-            "cannot connect to daemon at {} ({}) — start it with: everything-linux daemon",
+            "cannot connect to daemon at {} ({}) — start it with: tutto daemon",
             socket.display(),
             e
         )
@@ -68,7 +68,7 @@ pub fn format_search_digest(resp: &serde_json::Value, query: &str, offset: u64) 
 
 pub fn format_stats(resp: &serde_json::Value) -> String {
     format!(
-        "everything-linux {}\nentries: {}\ndirs watched: {}\nroots: {}\nindex built: {}\nevents applied: {}\nwatch overflow: {}\nrefreshing: {}\nwatcher alive: {}\nwatch failures: {}\nuptime: {}s\n",
+        "tutto {}\nentries: {}\ndirs watched: {}\nroots: {}\nindex built: {}\nevents applied: {}\nwatch overflow: {}\nrefreshing: {}\nwatcher alive: {}\nwatch failures: {}\nuptime: {}s\n",
         resp["version"].as_str().unwrap_or("?"),
         resp["entries"].as_u64().unwrap_or(0),
         resp["dirs_watched"].as_u64().unwrap_or(0),

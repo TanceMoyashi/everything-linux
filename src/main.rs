@@ -1,4 +1,4 @@
-//! everything-linux — instant filename search for Linux CLI and AI
+//! tutto — instant filename search for Linux CLI and AI
 //! agents. An original implementation inspired by Everything
 //! (voidtools): a resident daemon keeps a filename index fresh with
 //! inotify; a thin CLI and an MCP (stdio) front-end query it over a
@@ -31,13 +31,13 @@ fn main() {
 
 fn usage() {
     eprintln!(
-        "everything-linux {}\n\n\
+        "tutto {}\n\n\
 USAGE:\n\
-  everything-linux daemon [--root PATH]... [--socket PATH] [--refresh-hours N]\n\
-  everything-linux search [--limit N] [--offset N] [--regex] [--case-sensitive] [--json] [--socket PATH] <query...>\n\
-  everything-linux stats [--socket PATH]\n\
-  everything-linux doctor [--socket PATH]\n\
-  everything-linux mcp\n\n\
+  tutto daemon [--root PATH]... [--socket PATH] [--refresh-hours N]\n\
+  tutto search [--limit N] [--offset N] [--regex] [--case-sensitive] [--json] [--socket PATH] <query...>\n\
+  tutto stats [--socket PATH]\n\
+  tutto doctor [--socket PATH]\n\
+  tutto mcp\n\n\
 The daemon must be running for search/stats/mcp to work.",
         env!("CARGO_PKG_VERSION")
     );
@@ -55,7 +55,7 @@ fn real_main(args: &[String]) -> i32 {
         "doctor" => cmd_stats(&args[1..], true),
         "mcp" => mcp::run_mcp(),
         "--version" | "-V" => {
-            println!("everything-linux {}", env!("CARGO_PKG_VERSION"));
+            println!("tutto {}", env!("CARGO_PKG_VERSION"));
             0
         }
         "--help" | "-h" | "help" => {

@@ -1,4 +1,4 @@
-# everything-linux (working name)
+# tutto
 
 > Instant filename search for the Linux command line and AI agents —
 > a resident index that stays fresh, so a file exists in search the
@@ -21,7 +21,7 @@ the file you created a second ago is invisible. AI agents feel both
 problems repeatedly: they re-run `find` again and again while
 exploring, and they cannot find artifacts they just generated.
 
-everything-linux keeps the index **in memory and continuously fresh**
+tutto keeps the index **in memory and continuously fresh**
 with inotify, and exposes it through:
 
 - a **CLI** with digested results (total count + a capped list, so a
@@ -34,13 +34,13 @@ with inotify, and exposes it through:
 cargo build --release
 
 # start the daemon (indexes $HOME by default; repeat --root to add trees)
-./target/release/everything-linux daemon --root /home --root /srv/data
+./target/release/tutto daemon --root /home --root /srv/data
 
 # search: space-separated AND substrings of the full path
-./target/release/everything-linux search fastsh cargo
-./target/release/everything-linux search ext:rs config
-./target/release/everything-linux search --regex '.*\.toml$'
-./target/release/everything-linux stats
+./target/release/tutto search fastsh cargo
+./target/release/tutto search ext:rs config
+./target/release/tutto search --regex '.*\.toml$'
+./target/release/tutto stats
 ```
 
 Search syntax is a subset of the ES command-line syntax documented at
@@ -53,7 +53,7 @@ union into one OR set (substring terms are ANDed).
 
 ## MCP
 
-Run `everything-linux mcp` as a stdio MCP server; it forwards to the
+Run `tutto mcp` as a stdio MCP server; it forwards to the
 daemon (which must be running, on the default socket path). Tools:
 
 - `search` — `{query, limit?, regex?}` → digested results
@@ -68,7 +68,7 @@ daemon (which must be running, on the default socket path). Tools:
   tree, some directories cannot be watched — `doctor` reports the
   watched-directory count honestly rather than pretending coverage.
 - A binary snapshot is kept under
-  `~/.local/share/everything-linux/index.bin` so a restart starts
+  `~/.local/share/tutto/index.bin` so a restart starts
   from the last state and reconciles with a re-walk; a periodic
   re-walk (default 24 h, `--refresh-hours`) repairs any events that
   were missed, and an inotify queue overflow triggers one immediately.
