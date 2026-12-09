@@ -169,7 +169,7 @@ fn cmd_search(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--limit" if i + 1 < args.len() => {
+            "--limit" | "-n" if i + 1 < args.len() => {
                 limit = args[i + 1].parse().unwrap_or(50);
                 i += 2;
             }
@@ -177,15 +177,15 @@ fn cmd_search(args: &[String]) -> i32 {
                 offset = args[i + 1].parse().unwrap_or(0);
                 i += 2;
             }
-            "--regex" => {
+            "--regex" | "-r" => {
                 regex = true;
                 i += 1;
             }
-            "--case-sensitive" => {
+            "--case-sensitive" | "-c" => {
                 case_sensitive = true;
                 i += 1;
             }
-            "--json" => {
+            "--json" | "-j" => {
                 json_out = true;
                 i += 1;
             }
