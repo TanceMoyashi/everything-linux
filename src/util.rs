@@ -36,6 +36,29 @@ pub fn fmt_time(unix: i64) -> String {
     )
 }
 
+/// Format a Unix timestamp in the process's local time zone.
+pub fn fmt_local_time(unix: i64) -> String {
+    let time = unix as libc::time_t;
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // localtime_r writes to caller-owned storage and is safe to use
+    // concurrently. It returns null for out-of-range timestamps.
+    let local = unsafe {
+        if libc::localtime_r(&time, local.as_mut_ptr()).is_null() {
+            return unix.to_string();
+        }
+        local.assume_init()
+    };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        i64::from(local.tm_year) + 1900,
+        local.tm_mon + 1,
+        local.tm_mday,
+        local.tm_hour,
+        local.tm_min,
+        local.tm_sec,
+    )
+}
+
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;

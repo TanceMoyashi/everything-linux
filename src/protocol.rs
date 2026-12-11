@@ -16,6 +16,10 @@ pub struct Request {
     pub limit: usize,
     #[serde(default)]
     pub offset: usize,
+    #[serde(default)]
+    pub since: i64,
+    #[serde(default)]
+    pub kind: String,
 }
 
 fn default_limit() -> usize {
@@ -55,10 +59,20 @@ impl SearchResponse {
 }
 
 #[derive(Debug, Serialize)]
+pub struct RecentResponse {
+    pub ok: bool,
+    pub total: usize,
+    pub truncated: bool,
+    pub took_ms: f64,
+    pub results: Vec<crate::journal::Record>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct StatsResponse {
     pub ok: bool,
     pub version: String,
     pub entries: usize,
+    pub journal_entries: usize,
     pub dirs_watched: usize,
     pub roots: Vec<String>,
     pub built_unix: i64,

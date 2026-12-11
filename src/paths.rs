@@ -28,6 +28,10 @@ pub fn default_snapshot() -> PathBuf {
     data_dir().join("index.bin")
 }
 
+pub fn default_journal() -> PathBuf {
+    data_dir().join("journal.jsonl")
+}
+
 pub fn default_root() -> String {
     std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
 }

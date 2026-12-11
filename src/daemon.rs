@@ -1,7 +1,7 @@
 //! The resident daemon: holds the index in memory, serves searches over a
 //! Unix domain socket, and keeps the index fresh with inotify.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -13,6 +13,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::index::{now_unix, Entry, Index};
+use crate::journal::{self, Journal, Kind, Record};
 use crate::protocol::{Request, ResultEntry, SearchResponse, StatsResponse};
 use crate::query;
 use crate::watcher::{Event, Watcher};
@@ -21,6 +22,9 @@ pub struct DaemonOpts {
     pub roots: Vec<String>,
     pub socket: PathBuf,
     pub snapshot: PathBuf,
+    pub journal: PathBuf,
+    pub journal_max_entries: usize,
+    pub journal_max_days: u64,
     /// full re-walk interval in hours (0 = never)
     pub refresh_hours: u64,
 }
@@ -29,7 +33,8 @@ pub struct Shared {
     pub index: RwLock<Index>,
     pub roots: Vec<String>,
     pub snapshot: PathBuf,
-    pub snapshot_str: String,
+    own_paths: [String; 2],
+    journal: RwLock<Journal>,
     pub started: Instant,
     pub events_applied: AtomicU64,
     pub watch_overflow: AtomicBool,
@@ -94,10 +99,33 @@ pub fn run_daemon(opts: DaemonOpts) -> std::io::Result<()> {
         }
     }
 
+    let own_paths = [&opts.snapshot, &opts.journal].map(|file| {
+        // The watched roots are canonical. Resolve the data directory
+        // too, so a symlink to it does not bypass the exclusion.
+        let path = file
+            .parent()
+            .and_then(|parent| {
+                let _ = fs::create_dir_all(parent);
+                Some(fs::canonicalize(parent).ok()?.join(file.file_name()?))
+            })
+            .unwrap_or_else(|| file.clone());
+        path.to_string_lossy().into_owned()
+    });
+    initial
+        .entries
+        .retain(|entry| !is_own_path(&own_paths, &entry.path));
+    let journal = Journal::load(
+        opts.journal,
+        opts.journal_max_entries,
+        opts.journal_max_days,
+        now_unix(),
+    );
+
     let shared = Arc::new(Shared {
         index: RwLock::new(initial),
         roots: opts.roots.clone(),
-        snapshot_str: opts.snapshot.to_string_lossy().into_owned(),
+        own_paths,
+        journal: RwLock::new(journal),
         snapshot: opts.snapshot.clone(),
         started: Instant::now(),
         events_applied: AtomicU64::new(0),
@@ -210,6 +238,16 @@ fn dispatch(line: &str, shared: &Shared) -> String {
             };
             serde_json::to_string(&resp).unwrap()
         }
+        "recent" => {
+            let started = Instant::now();
+            let response =
+                shared
+                    .journal
+                    .read()
+                    .unwrap()
+                    .recent(&req, req.limit.min(MAX_RESULTS), started);
+            serde_json::to_string(&response).unwrap()
+        }
         "stats" | "doctor" => {
             let resp = {
                 let idx = shared.index.read().unwrap();
@@ -217,6 +255,7 @@ fn dispatch(line: &str, shared: &Shared) -> String {
                     ok: true,
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     entries: idx.entries.len(),
+                    journal_entries: shared.journal.read().unwrap().len(),
                     dirs_watched: shared.watched_dirs.load(Ordering::Relaxed),
                     roots: idx.roots.clone(),
                     built_unix: idx.built_unix,
@@ -245,12 +284,12 @@ fn dispatch(line: &str, shared: &Shared) -> String {
 /// followed (a queued directory is re-checked with symlink_metadata
 /// before descending, in case it was swapped for a link). The start
 /// directory itself is not included in the returned entries. The
-/// daemon's own snapshot files are never indexed.
+/// daemon's own data files are never indexed.
 /// Returns (entries, watch_failures). A directory whose watch
 /// registration fails is still enumerated (best effort), but the
 /// failure is counted and surfaced via stats/doctor: its later
 /// changes will not be seen until the next reconcile.
-fn watched_walk(watcher: &mut Watcher, root: &Path, snapshot_str: &str) -> (Vec<Entry>, usize) {
+fn watched_walk(watcher: &mut Watcher, root: &Path, own_paths: &[String]) -> (Vec<Entry>, usize) {
     use std::os::unix::fs::MetadataExt;
     let mut entries = Vec::new();
     let mut failures = 0usize;
@@ -293,7 +332,7 @@ fn watched_walk(watcher: &mut Watcher, root: &Path, snapshot_str: &str) -> (Vec<
         for ent in rd.flatten() {
             let p = ent.path();
             let ps = p.to_string_lossy().into_owned();
-            if ps == snapshot_str || ps.starts_with(&format!("{}.tmp", snapshot_str)) {
+            if is_own_path(own_paths, &ps) {
                 continue;
             }
             let is_dir = ent.file_type().map(|f| f.is_dir()).unwrap_or(false);
@@ -325,7 +364,7 @@ fn reconcile(shared: &Shared, watcher: &mut Watcher) {
     let mut all_entries = Vec::new();
     let mut failures = 0usize;
     for r in &shared.roots {
-        let (entries, f) = watched_walk(watcher, Path::new(r), &shared.snapshot_str);
+        let (entries, f) = watched_walk(watcher, Path::new(r), &shared.own_paths);
         all_entries.extend(entries);
         failures += f;
     }
@@ -355,10 +394,18 @@ fn save_snapshot(shared: &Shared) {
         }
     };
     let _ = copy.save(&shared.snapshot);
+    if let Err(e) = Journal::compact(&shared.journal) {
+        eprintln!("tutto: journal compaction failed: {}", e);
+    }
 }
 
-fn is_snapshot_path(shared: &Shared, path: &str) -> bool {
-    path == shared.snapshot_str || path.starts_with(&format!("{}.tmp", shared.snapshot_str))
+fn is_own_path(own_paths: &[String], path: &str) -> bool {
+    own_paths.iter().any(|own| {
+        path == own
+            || path
+                .strip_prefix(own)
+                .is_some_and(|suffix| suffix.starts_with(".tmp"))
+    })
 }
 
 /// True when `path` is a proper descendant of one of the roots.
@@ -379,14 +426,23 @@ fn touch_parent(shared: &Shared, idx: &mut Index, path: &str) {
     // directory's mtime. The parent of a top-level entry is the root
     // itself, which is not an index entry — under_roots excludes it.
     if let Some(pos) = path.rfind('/') {
-        let parent = if pos == 0 { "/".to_string() } else { path[..pos].to_string() };
-        if under_roots(shared, &parent) {
+        let parent = if pos == 0 {
+            "/".to_string()
+        } else {
+            path[..pos].to_string()
+        };
+        if under_roots(shared, &parent) && !is_own_path(&shared.own_paths, &parent) {
             idx.upsert_path(Path::new(&parent));
         }
     }
 }
 
-fn apply_event(shared: &Shared, watcher: &mut Watcher, ev: &Event) -> bool {
+fn apply_event(
+    shared: &Shared,
+    watcher: &mut Watcher,
+    ev: &Event,
+    removed_by_self: &mut Option<String>,
+) -> bool {
     // Returns true when the index changed.
     if ev.mask & libc::IN_Q_OVERFLOW != 0 {
         shared.watch_overflow.store(true, Ordering::Relaxed);
@@ -432,7 +488,11 @@ fn apply_event(shared: &Shared, watcher: &mut Watcher, ev: &Event) -> bool {
                 // watched tree, or deleted).
                 {
                     let mut idx = shared.index.write().unwrap();
+                    let previous_len = idx.entries.len();
                     idx.remove_path(&dir);
+                    if idx.entries.len() != previous_len && !is_own_path(&shared.own_paths, &dir) {
+                        *removed_by_self = Some(dir.clone());
+                    }
                 }
                 watcher.forget_below(&dir);
                 if shared.roots.iter().any(|r| *r == dir) {
@@ -446,7 +506,7 @@ fn apply_event(shared: &Shared, watcher: &mut Watcher, ev: &Event) -> bool {
         Some(p) => p,
         None => return false,
     };
-    if is_snapshot_path(shared, &path) {
+    if is_own_path(&shared.own_paths, &path) {
         return false;
     }
     if ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
@@ -454,7 +514,7 @@ fn apply_event(shared: &Shared, watcher: &mut Watcher, ev: &Event) -> bool {
             // Walk first (registers watches, reads the current state),
             // then merge under the lock.
             let (mut entries, failures) =
-                watched_walk(watcher, Path::new(&path), &shared.snapshot_str);
+                watched_walk(watcher, Path::new(&path), &shared.own_paths);
             if failures > 0 {
                 shared
                     .watch_failures
@@ -519,11 +579,38 @@ fn watcher_loop(shared: Arc<Shared>, refresh_interval: Duration) {
             .store(watcher.watched_dirs(), Ordering::Relaxed);
         if !events.is_empty() {
             let overflow = events.iter().any(|e| e.mask & libc::IN_Q_OVERFLOW != 0);
-            for ev in &events {
-                if apply_event(&shared, &mut watcher, ev) {
+            let time = now_unix();
+            let event_records =
+                journal::event_records(&events, time, |path| is_own_path(&shared.own_paths, path));
+            // A directory deletion can report DELETE_SELF before its
+            // parent's DELETE. Both events update the index as usual,
+            // but journal the directory once when both are in this batch.
+            let named_removals: HashSet<_> = event_records
+                .iter()
+                .flatten()
+                .filter(|record| {
+                    record.is_dir && matches!(record.kind, Kind::Deleted | Kind::Renamed)
+                })
+                .map(|record| record.path.clone())
+                .collect();
+            let mut records = Vec::new();
+            for (ev, record) in events.iter().zip(event_records) {
+                let mut removed_by_self = None;
+                if apply_event(&shared, &mut watcher, ev, &mut removed_by_self) {
                     dirty = true;
                     shared.events_applied.fetch_add(1, Ordering::Relaxed);
                 }
+                if let Some(record) = record {
+                    records.push(record);
+                }
+                if let Some(path) = removed_by_self {
+                    if !named_removals.contains(path.as_str()) {
+                        records.push(Record::new(time, Kind::Deleted, path, true));
+                    }
+                }
+            }
+            if !records.is_empty() {
+                shared.journal.write().unwrap().append(records, time);
             }
             shared
                 .watched_dirs
@@ -538,7 +625,9 @@ fn watcher_loop(shared: Arc<Shared>, refresh_interval: Duration) {
                 last_refresh = Instant::now();
             }
         }
-        if dirty && last_snapshot.elapsed() > Duration::from_secs(30) {
+        if last_snapshot.elapsed() > Duration::from_secs(30)
+            && (dirty || shared.journal.read().unwrap().needs_compaction())
+        {
             save_snapshot(&shared);
             dirty = false;
             last_snapshot = Instant::now();

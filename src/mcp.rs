@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 use crate::client;
 use crate::paths;
 
+const MAX_RECENT_HOURS: u64 = 100 * 365 * 24;
+
 pub fn run_mcp() -> i32 {
     let socket = paths::default_socket();
     let stdin = std::io::stdin();
@@ -157,8 +159,23 @@ fn tool_defs() -> Value {
             }
         },
         {
+            "name": "recent",
+            "description": "List recently observed filesystem changes, newest first.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hours": {
+                        "type": "number", "minimum": 0, "maximum": MAX_RECENT_HOURS, "default": 24
+                    },
+                    "kind": { "type": "string" },
+                    "path": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 0, "maximum": 1000, "default": 50 }
+                }
+            }
+        },
+        {
             "name": "stats",
-            "description": "Index statistics: entry count, watched directories, roots, freshness state.",
+            "description": "Index statistics: entry and journal counts, watched directories, roots, freshness state.",
             "inputSchema": { "type": "object", "properties": {} }
         }
     ])
@@ -198,6 +215,29 @@ fn call_tool(name: &str, args: &Value, socket: &PathBuf) -> Result<Value, String
                 "regex": regex
             })
         }
+        "recent" => {
+            let hours = match args.get("hours") {
+                None => 24.0,
+                Some(value) => value
+                    .as_f64()
+                    .filter(|hours| (0.0..=MAX_RECENT_HOURS as f64).contains(hours))
+                    .ok_or_else(|| {
+                        format!("recent: 'hours' must be a number in 0..={MAX_RECENT_HOURS}")
+                    })?,
+            };
+            let kind = optional_string(args, "kind")?;
+            let path = optional_string(args, "path")?;
+            let limit = match args.get("limit") {
+                None => 50,
+                Some(value) => value
+                    .as_u64()
+                    .filter(|&n| n <= 1000)
+                    .ok_or("recent: 'limit' must be an integer in 0..=1000")?,
+            };
+            // Include the first whole second inside a fractional window.
+            let since = crate::index::now_unix().saturating_sub((hours * 3600.0) as i64);
+            json!({"cmd": "recent", "since": since, "kind": kind, "query": path, "limit": limit})
+        }
         "stats" => json!({"cmd": "stats"}),
         other => return Err(format!("unknown tool: {}", other)),
     };
@@ -210,10 +250,12 @@ fn call_tool(name: &str, args: &Value, socket: &PathBuf) -> Result<Value, String
                     "isError": true
                 }));
             }
-            let text = if name == "search" {
-                client::format_search_digest(&resp, args["query"].as_str().unwrap_or(""), 0)
-            } else {
-                client::format_stats(&resp)
+            let text = match name {
+                "search" => {
+                    client::format_search_digest(&resp, args["query"].as_str().unwrap_or(""), 0)
+                }
+                "recent" => client::format_recent_digest(&resp, &req),
+                _ => client::format_stats(&resp),
             };
             Ok(json!({
                 "content": [{ "type": "text", "text": text }]
@@ -223,5 +265,14 @@ fn call_tool(name: &str, args: &Value, socket: &PathBuf) -> Result<Value, String
             "content": [{ "type": "text", "text": e }],
             "isError": true
         })),
+    }
+}
+
+fn optional_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    match args.get(key) {
+        None => Ok(""),
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| format!("recent: '{}' must be a string", key)),
     }
 }

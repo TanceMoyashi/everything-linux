@@ -458,6 +458,36 @@ mod tests {
     }
 
     #[test]
+    fn build_merges_disjoint_and_overlapping_roots() {
+        let base = std::env::temp_dir().join(format!("tutto-roots-{}", std::process::id()));
+        let left = base.join("left");
+        let nested = left.join("nested");
+        let right = base.join("right");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::write(nested.join("a.txt"), b"a").unwrap();
+        fs::write(right.join("b.txt"), b"b").unwrap();
+        let mut roots = vec![
+            left.to_string_lossy().into_owned(),
+            right.to_string_lossy().into_owned(),
+        ];
+        let disjoint = Index::build(&roots);
+        assert_eq!(disjoint.entries.len(), 3);
+        assert!(disjoint
+            .entries
+            .iter()
+            .any(|e| e.path == nested.join("a.txt").to_string_lossy()));
+        assert!(disjoint
+            .entries
+            .iter()
+            .any(|e| e.path == right.join("b.txt").to_string_lossy()));
+
+        roots.push(nested.to_string_lossy().into_owned());
+        assert_eq!(Index::build(&roots).entries, disjoint.entries);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn ext_lower_cases() {
         assert_eq!(Entry::new("/a/B.TAR.GZ".into(), 0, 0, false).ext_lower(), "gz");
         assert_eq!(Entry::new("/a/.bashrc".into(), 0, 0, false).ext_lower(), "");

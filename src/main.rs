@@ -7,6 +7,7 @@
 mod client;
 mod daemon;
 mod index;
+mod journal;
 mod mcp;
 mod paths;
 mod protocol;
@@ -33,12 +34,13 @@ fn usage() {
     eprintln!(
         "tutto {}\n\n\
 USAGE:\n\
-  tutto daemon [--root PATH]... [--socket PATH] [--refresh-hours N]\n\
+  tutto daemon [--root PATH]... [--socket PATH] [--refresh-hours N] [--journal-max-entries N] [--journal-max-days N]\n\
   tutto search [--limit N] [--offset N] [--regex] [--case-sensitive] [--json] [--socket PATH] <query...>\n\
+  tutto recent [--since DUR|UNIX] [--kind KIND] [--path SUBSTR] [--limit N] [--offset N] [--json] [--socket PATH]\n\
   tutto stats [--socket PATH]\n\
   tutto doctor [--socket PATH]\n\
   tutto mcp\n\n\
-The daemon must be running for search/stats/mcp to work.",
+The daemon must be running for search/recent/stats/mcp to work.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -51,6 +53,7 @@ fn real_main(args: &[String]) -> i32 {
     match args[0].as_str() {
         "daemon" => cmd_daemon(&args[1..]),
         "search" => cmd_search(&args[1..]),
+        "recent" => cmd_recent(&args[1..]),
         "stats" => cmd_stats(&args[1..], false),
         "doctor" => cmd_stats(&args[1..], true),
         "mcp" => mcp::run_mcp(),
@@ -91,6 +94,8 @@ fn cmd_daemon(args: &[String]) -> i32 {
     let mut roots: Vec<String> = Vec::new();
     let mut socket = paths::default_socket();
     let mut refresh_hours: u64 = 24;
+    let mut journal_max_entries = journal::DEFAULT_MAX_ENTRIES;
+    let mut journal_max_days = journal::DEFAULT_MAX_DAYS;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -104,6 +109,26 @@ fn cmd_daemon(args: &[String]) -> i32 {
             }
             "--refresh-hours" if i + 1 < args.len() => {
                 refresh_hours = args[i + 1].parse().unwrap_or(24);
+                i += 2;
+            }
+            "--journal-max-entries" if i + 1 < args.len() => {
+                match args[i + 1].parse() {
+                    Ok(n) if n >= 1 => journal_max_entries = n,
+                    _ => {
+                        eprintln!("daemon: --journal-max-entries requires a positive integer");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "--journal-max-days" if i + 1 < args.len() => {
+                match args[i + 1].parse() {
+                    Ok(n) if n >= 1 => journal_max_days = n,
+                    _ => {
+                        eprintln!("daemon: --journal-max-days requires a positive integer");
+                        return 2;
+                    }
+                }
                 i += 2;
             }
             other => {
@@ -148,6 +173,9 @@ fn cmd_daemon(args: &[String]) -> i32 {
         roots,
         socket,
         snapshot: paths::default_snapshot(),
+        journal: paths::default_journal(),
+        journal_max_entries,
+        journal_max_days,
         refresh_hours,
     }) {
         Ok(()) => 0,
@@ -223,6 +251,93 @@ fn cmd_search(args: &[String]) -> i32 {
                 print!("{}", client::format_search_digest(&resp, &q, offset as u64));
             }
             0
+        }
+        Err(e) => {
+            eprintln!("{}", e);
+            1
+        }
+    }
+}
+
+fn parse_since(value: &str, now: i64) -> Option<i64> {
+    let unit = match value.as_bytes().last() {
+        Some(b'm') => 60,
+        Some(b'h') => 3_600,
+        Some(b'd') => 86_400,
+        _ => return value.parse().ok(),
+    };
+    let count: i64 = value[..value.len() - 1].parse().ok()?;
+    if count < 0 {
+        return None;
+    }
+    now.checked_sub(count.checked_mul(unit)?)
+}
+
+fn cmd_recent(args: &[String]) -> i32 {
+    let mut socket = paths::default_socket();
+    let now = index::now_unix();
+    let mut since = now - 86_400;
+    let mut kind = "";
+    let mut query = "";
+    let mut limit = 50usize;
+    let mut offset = 0usize;
+    let mut json_out = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--json" {
+            json_out = true;
+            continue;
+        }
+        let valid = match arg.as_str() {
+            "--since" => args
+                .next()
+                .and_then(|value| parse_since(value, now))
+                .map(|value| since = value),
+            "--kind" => args.next().map(|value| kind = value),
+            "--path" => args.next().map(|value| query = value),
+            "--socket" => args.next().map(|value| socket = PathBuf::from(value)),
+            "--limit" => args
+                .next()
+                .and_then(|value| value.parse().ok())
+                .map(|value| limit = value),
+            "--offset" => args
+                .next()
+                .and_then(|value| value.parse().ok())
+                .map(|value| offset = value),
+            _ => None,
+        };
+        if valid.is_none() {
+            eprintln!(
+                "recent: unknown option or missing or invalid value: {}",
+                arg
+            );
+            return 2;
+        }
+    }
+
+    let req = serde_json::json!({
+        "cmd": "recent",
+        "since": since,
+        "kind": kind,
+        "query": query,
+        "limit": limit,
+        "offset": offset
+    });
+    match client::request(&socket, &req) {
+        Ok(resp) if resp["ok"].as_bool() == Some(true) => {
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            } else {
+                print!("{}", client::format_recent_digest(&resp, &req));
+            }
+            0
+        }
+        Ok(resp) => {
+            eprintln!(
+                "recent failed: {}",
+                resp["error"].as_str().unwrap_or("unknown error")
+            );
+            1
         }
         Err(e) => {
             eprintln!("{}", e);

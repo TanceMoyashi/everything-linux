@@ -25,6 +25,7 @@ pub struct Event {
     pub dir: String,
     pub name: Option<String>,
     pub mask: u32,
+    pub cookie: u32,
     pub is_dir: bool,
 }
 
@@ -184,6 +185,7 @@ impl Watcher {
         while off + 16 <= total {
             let wd = i32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
             let mask = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap());
+            let cookie = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap());
             let len = u32::from_ne_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
             let name = if len > 0 {
                 let raw = &buf[off + 16..off + 16 + len];
@@ -198,6 +200,7 @@ impl Watcher {
                     dir: String::new(),
                     name: None,
                     mask,
+                    cookie,
                     is_dir: false,
                 });
             } else if mask & libc::IN_IGNORED != 0 {
@@ -208,6 +211,7 @@ impl Watcher {
                     dir: dir.clone(),
                     name,
                     mask,
+                    cookie,
                     is_dir: mask & libc::IN_ISDIR != 0,
                 });
             }
