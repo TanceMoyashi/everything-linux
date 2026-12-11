@@ -1,6 +1,6 @@
 [package]
 name = "tutto"
-version = "0.1.1"
+version = "0.2.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "Instant filename search for Linux CLI and AI agents, with a resident inotify-updated index and an MCP interface. An original implementation inspired by Everything (voidtools)."

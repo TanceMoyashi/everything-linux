@@ -43,13 +43,38 @@ cargo build --release
 ./target/release/tutto stats
 ```
 
-Search syntax is a subset of the ES command-line syntax documented at
-<https://www.voidtools.com/support/everything/command_line_interface/>:
-whitespace = AND, `"quoted phrases"`, `ext:` filters, and a regex
-mode. Two deliberate simplifications: plain terms match as substrings
-of the **full path** (the original matches against the name unless
-the term contains a path separator), and multiple `ext:` filters
-union into one OR set (substring terms are ANDed).
+Search syntax follows a subset of the ES command-line syntax.
+<https://www.voidtools.com/support/everything/command_line_interface/>
+
+Whitespace means AND, `|` means OR, and `!` negates the following
+predicate. NOT binds before AND, which binds before OR. Use `<...>`
+to group expressions and double quotes to keep a phrase literal.
+Regex mode treats the entire query as a single regular expression.
+
+- `ext:` takes a list of extensions separated by semicolons or commas.
+- `dm:` filters modified dates by local calendar day. Use `today`,
+  `yesterday`, `YYYY`, `YYYY-MM`, or `YYYY-MM-DD`. Slashes also work
+  as date separators. Years and months represent entire periods.
+- `size:` filters byte sizes. It accepts integers or decimals with
+  optional `b`, `kb`, `mb`, `gb`, or `tb` units based on powers of 1024.
+  Decimal values round to the nearest byte.
+
+Both `dm:` and `size:` support inclusive `A..B` ranges and the
+comparisons `=`, `>`, `>=`, `<`, and `<=`. A bare value means equality
+with the size or membership in the date period. For date periods,
+`>` and `<=` compare against the end, while `<` and `>=` compare
+against the start.
+
+Two deliberate simplifications apply. Plain terms match substrings
+of the **full path** (ES defaults to matching the name for terms
+without a path separator). Multiple positive `ext:` filters within
+one AND chain union their extensions. Negated filters are independent.
+
+```sh
+./target/release/tutto search '<config | settings> ext:rs ext:toml'
+./target/release/tutto search 'dm:>=2024-02 !ext:log'
+./target/release/tutto search 'size:1.5kb..2mb dm:yesterday..today'
+```
 
 ## MCP
 
@@ -87,9 +112,9 @@ daemon (which must be running, on the default socket path). Tools:
 
 ## Status
 
-Phase 0.1 — daemon + CLI + MCP search, measured against `find` on
-real trees. Query-syntax extensions (date/size filters, full boolean
-logic) are deliberately left for later phases.
+Phase 0.2 (version 0.2.1) adds `dm:` date filters, `size:` size filters,
+and full boolean logic (AND, OR, NOT, and grouping) to daemon, CLI,
+and MCP search.
 
 ## License
 
